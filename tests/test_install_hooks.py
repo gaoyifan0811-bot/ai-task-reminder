@@ -81,9 +81,18 @@ class HookConfigTest(unittest.TestCase):
         twice = add_reminder_hooks(once, "codex", SCRIPT)
         self.assertEqual(once, twice)
 
+    def test_claude_also_watches_tools_that_open_their_own_dialog(self):
+        updated = add_reminder_hooks({}, "claude", SCRIPT)
+        self.assertEqual(updated["PreToolUse"], [{
+            "matcher": "mcp__.*__request_.*",
+            "hooks": [{"type": "command", "command": "/usr/bin/python3 /p/task_reminder.py claude needs-approval || true"}]}])
+        self.assertNotIn("PreToolUse", add_reminder_hooks({}, "codex", SCRIPT))
+        self.assertEqual(remove_reminder_hooks(updated), {})
+
     def test_both_tools_get_the_same_four_events(self):
         for tool in ["claude", "codex"]:
             updated = add_reminder_hooks({}, tool, SCRIPT)
+            updated.pop("PreToolUse", None)
             self.assertEqual(set(updated), {"UserPromptSubmit", "Stop", "PermissionRequest", "PostToolUse"})
             self.assertEqual(all_commands(updated, "Stop"),
                              ["/usr/bin/python3 /p/task_reminder.py %s turn-end || true" % tool])

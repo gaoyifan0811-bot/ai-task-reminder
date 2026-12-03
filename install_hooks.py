@@ -30,6 +30,10 @@ HOOK_EVENT_TO_REMINDER_EVENT = {
     "PostToolUse": "tool-finished",
 }
 
+# 这些工具自己弹对话框等人点（比如「请求控制某个应用」「请求访问某个文件夹」），不走「要批准」的信号，
+# 所以在它们开始前就当作「在等你」。只有 Claude Code 有这类工具。
+DIALOG_TOOL_MATCHER = "mcp__.*__request_.*"
+
 FEISHU_WEBHOOK_PREFIXES = (
     "https://open.feishu.cn/open-apis/bot/v2/hook/",
     "https://open.larksuite.com/open-apis/bot/v2/hook/",
@@ -107,6 +111,10 @@ def add_reminder_hooks(hooks_config, tool, script_path):
         command = reminder_hook_command(script_path, tool, reminder_event)
         updated_config.setdefault(hook_event, []).append(
             {"hooks": [{"type": "command", "command": command}]})
+    if tool == "claude":
+        updated_config.setdefault("PreToolUse", []).append({
+            "matcher": DIALOG_TOOL_MATCHER,
+            "hooks": [{"type": "command", "command": reminder_hook_command(script_path, tool, "needs-approval")}]})
     return updated_config
 
 

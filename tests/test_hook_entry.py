@@ -43,6 +43,11 @@ class SummarySourceTest(unittest.TestCase):
         self.assertEqual(summary_source_from_hook("needs-approval", hook), '["bash", "-lc", "安装 依赖"]')
         self.assertIsNone(summary_source_from_hook("needs-approval", {}))
 
+    def test_summary_source_for_dialog_tool_prefers_its_reason(self):
+        hook = {"tool_name": "mcp__computer-use__request_access",
+                "tool_input": {"apps": ["微信开发者工具"], "reason": "先在模拟器里确认能正常显示"}}
+        self.assertEqual(summary_source_from_hook("needs-approval", hook), "先在模拟器里确认能正常显示")
+
     def test_summary_source_for_question(self):
         hook = {"tool_name": "AskUserQuestion",
                 "tool_input": {"questions": [{"question": "用哪种形态？"}, {"question": "第二问"}]}}
@@ -222,6 +227,15 @@ class MainTest(unittest.TestCase):
         self.run_main_at(1000.0, ["claude", "turn-end"], {"session_id": "s1", "cwd": "/Users/x/项目甲"})
         self.mock_start.assert_called_once()
 
+    def test_main_same_request_reported_twice_sends_once(self):
+        # 自带对话框的工具：先由「工具开始前」报一次，需要权限时「要批准」又报一次，其实是同一件事
+        hook = {"session_id": "s1", "cwd": "/Users/x/项目甲", "tool_name": "mcp__computer-use__request_access",
+                "tool_input": {"reason": "要用微信开发者工具"}}
+        self.mock_idle.return_value = 600.0
+        self.run_main_at(1000.0, ["claude", "needs-approval"], hook)
+        self.run_main_at(1000.4, ["claude", "needs-approval"], hook)
+        self.mock_start.assert_called_once_with("⏸ Claude Code 等你批准｜项目甲\n想执行：要用微信开发者工具", 0, "s1", 1000.0)
+
     def test_main_tool_finished_does_not_need_cwd(self):
         self.assertEqual(main(["codex", "tool-finished"], json.dumps({"session_id": "s1"})), 0)
         self.mock_alert.assert_not_called()
@@ -273,6 +287,19 @@ class DeliverTest(unittest.TestCase):
     def test_deliver_finished_message_is_dropped_when_a_later_stop_replaced_it(self):
         mark_stopped(self.state_dir, "s1", 1990.0, 1000.0)
         deliver("文本", 0, "s1", None, 1930.0)
+        self.mock_send_with_retry.assert_not_called()
+
+    def test_deliver_approval_message_waits_to_confirm_it_is_still_pending(self):
+        mark_waiting_for_approval(self.state_dir, "s1", 1030.0, "mcp__computer-use__request_access")
+        deliver("文本", 0, "s1", 1030.0)
+        self.mock_sleep.assert_called_once_with(task_reminder.CONFIRM_WAITING_SECONDS)
+        self.mock_send_with_retry.assert_called_once_with(SETTINGS["webhook_url"], "文本")
+
+    def test_deliver_approval_message_is_dropped_when_answered_within_seconds(self):
+        # 比如工具其实不用弹对话框、立刻就返回了；或者人就在旁边，马上点了
+        mark_waiting_for_approval(self.state_dir, "s1", 1030.0, "mcp__computer-use__request_access")
+        self.mock_sleep.side_effect = lambda seconds: clear_waiting_for_approval(self.state_dir, "s1")
+        deliver("文本", 0, "s1", 1030.0)
         self.mock_send_with_retry.assert_not_called()
 
     def test_deliver_recheck_sends_when_still_waiting_and_user_away(self):

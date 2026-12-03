@@ -321,7 +321,9 @@ def summary_source_from_hook(event_kind, hook_input):
         questions = (hook_input.get("tool_input") or {}).get("questions") or []
         source = questions[0].get("question") if questions else None
     else:
-        source = (hook_input.get("tool_input") or {}).get("command") or hook_input.get("tool_name")
+        tool_input = hook_input.get("tool_input") or {}
+        # 自带对话框的工具没有命令，但会说明为什么要这个权限
+        source = tool_input.get("command") or tool_input.get("reason") or hook_input.get("tool_name")
     if source is None or isinstance(source, str):
         return source
     # 有的工具把命令给成列表而不是一段文字
@@ -348,6 +350,9 @@ def start_background_delivery(text, recheck_after_seconds, session_id, waiting_s
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# 「等你批准」「在问你」先等这么多秒，那次请求还卡着才发
+CONFIRM_WAITING_SECONDS = 10
+
 # 等批准的补查最多盯这么久；人一直在电脑前却不理，Mac 自带的弹窗已经提醒过了
 RECHECK_GIVE_UP_SECONDS = 1800
 
@@ -357,6 +362,7 @@ def deliver(text, recheck_after_seconds, session_id, waiting_since, stopped_at=N
 
     「跑完了」（给了 stopped_at）：先等一小会儿，会话没有又动起来才发。
     等批准的补查（recheck_after_seconds 大于 0）：那次请求还卡着、人也确实不在，才发。
+    「等你批准」「在问你」（给了 waiting_since）：先等几秒，那次请求还卡着才发。
     其余：立刻发。
     """
     if stopped_at is not None:
@@ -367,6 +373,10 @@ def deliver(text, recheck_after_seconds, session_id, waiting_since, stopped_at=N
             write_log_line(DECISION_RECORD_PATH, "会话 %s｜停下后 %d 秒内又动起来了，这条「跑完了」没发" % (
                 session_id[:8], CONFIRM_STOP_SECONDS))
             return
+    if waiting_since is not None and recheck_after_seconds == 0:
+        time.sleep(CONFIRM_WAITING_SECONDS)
+        if waiting_for_approval_since(STATE_DIR, session_id) != waiting_since:
+            return  # 几秒内就有人点了，或者那个工具其实不用等人、已经跑完
     if recheck_after_seconds > 0:
         give_up_at = time.time() + RECHECK_GIVE_UP_SECONDS
         seconds_to_wait = recheck_after_seconds
@@ -383,6 +393,9 @@ def deliver(text, recheck_after_seconds, session_id, waiting_since, stopped_at=N
             seconds_to_wait = max(recheck_after_seconds - idle_seconds, 10.0)
     send_with_retry(read_settings(SETTINGS_PATH)["webhook_url"], text)
 
+
+# 同一个工具在这么多秒内连着两次「要批准」，算同一次请求
+SAME_REQUEST_SECONDS = 5
 
 TOOL_LABELS = {"claude": "Claude Code", "codex": "Codex"}
 HOOK_EVENTS = ("turn-start", "turn-end", "needs-approval", "tool-finished")
@@ -467,6 +480,10 @@ def main(argv, stdin_text):
         mark_stopped(STATE_DIR, session_id, now_timestamp, task_started_at)
         waiting_since = None
     else:
+        existing_mark = read_waiting_mark(STATE_DIR, session_id)
+        if (existing_mark is not None and existing_mark["tool_name"] == hook_input.get("tool_name")
+                and now_timestamp - existing_mark["since"] < SAME_REQUEST_SECONDS):
+            return 0  # 同一次请求被两个钩子各报了一遍，前一遍已经在处理
         mark_waiting_for_approval(STATE_DIR, session_id, now_timestamp, hook_input.get("tool_name"))
         waiting_since = now_timestamp
         if hook_input.get("tool_name") == "AskUserQuestion":
