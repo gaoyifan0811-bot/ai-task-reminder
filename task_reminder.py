@@ -423,6 +423,13 @@ def main(argv, stdin_text):
     session_id = hook_input["session_id"]
     now_timestamp = time.time()
 
+    # Claude Code 给它启动的所有命令都带上 CLAUDECODE=1；Codex 带着它，说明这次是 Claude（或它的子 agent）
+    # 调 Codex 干活（比如复审）。Codex 跑完只是 Claude 那件事的一小步，Claude 整件事做完时自己会提醒。
+    if tool == "codex" and os.environ.get("CLAUDECODE") == "1":
+        if event in ("turn-end", "needs-approval"):
+            write_decision_record(tool, event, hook_input, None, None, "不发：这次 Codex 是 Claude 调起的")
+        return 0
+
     if event == "tool-finished":
         clear_waiting_for_approval(STATE_DIR, session_id, hook_input.get("tool_name"))
         return 0

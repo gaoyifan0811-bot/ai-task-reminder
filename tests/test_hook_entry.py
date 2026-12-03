@@ -91,6 +91,11 @@ class MainTest(unittest.TestCase):
         self.mock_idle = self.patch("keyboard_mouse_idle_seconds", mock.Mock(return_value=5.0))
         self.mock_start = self.patch("start_background_delivery", mock.Mock())
         self.mock_alert = self.patch("show_mac_alert", mock.Mock())
+        # 测试本身可能就是 Claude 跑的，先把「由 Claude 调起」的标记去掉
+        environ_patcher = mock.patch.dict(os.environ)
+        environ_patcher.start()
+        self.addCleanup(environ_patcher.stop)
+        os.environ.pop("CLAUDECODE", None)
 
     def patch(self, name, replacement):
         patcher = mock.patch.object(task_reminder, name, replacement)
@@ -200,6 +205,22 @@ class MainTest(unittest.TestCase):
         self.mock_start.reset_mock()
         self.run_main_at(1900.0, ["claude", "turn-end"], dict(hook, last_assistant_message="全部做完", background_tasks=[]))
         self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲｜用时 15 分钟\n全部做完", 0, "s1", None, 1900.0)
+
+    def test_main_codex_launched_by_claude_stays_silent(self):
+        # Claude（或它的子 agent）调 Codex 做复审：Codex 跑完只是 Claude 那件事的一小步
+        os.environ["CLAUDECODE"] = "1"
+        self.mock_idle.return_value = 600.0
+        hook = {"session_id": "s1", "cwd": "/Users/x/agent-a936"}
+        self.run_main_at(1000.0, ["codex", "turn-start"], hook)
+        self.run_main_at(1300.0, ["codex", "turn-end"], dict(hook, last_assistant_message="复审意见"))
+        self.run_main_at(1310.0, ["codex", "needs-approval"], dict(hook, tool_name="Bash"))
+        self.mock_start.assert_not_called()
+
+    def test_main_claude_itself_still_notifies_with_the_same_environment(self):
+        os.environ["CLAUDECODE"] = "1"
+        self.mock_idle.return_value = 600.0
+        self.run_main_at(1000.0, ["claude", "turn-end"], {"session_id": "s1", "cwd": "/Users/x/项目甲"})
+        self.mock_start.assert_called_once()
 
     def test_main_tool_finished_does_not_need_cwd(self):
         self.assertEqual(main(["codex", "tool-finished"], json.dumps({"session_id": "s1"})), 0)
