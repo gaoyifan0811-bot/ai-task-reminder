@@ -18,6 +18,7 @@ import urllib.request
 INSTALL_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_PATH = os.path.join(INSTALL_DIR, "配置.ini")
 LOG_PATH = os.path.join(INSTALL_DIR, "日志.txt")
+DECISION_RECORD_PATH = os.path.join(INSTALL_DIR, "提醒记录.txt")
 STATE_DIR = os.path.join(INSTALL_DIR, "状态")
 
 LOG_SIZE_LIMIT_BYTES = 1_000_000
@@ -236,6 +237,38 @@ def clear_background_wait_mark(state_dir, session_id):
     return True
 
 
+# AI 停下后先等这么多秒，确认它没有被排着队的后台任务通知马上叫醒，才发「跑完了」
+CONFIRM_STOP_SECONDS = 20
+
+
+def stop_mark_file_path(state_dir, session_id):
+    return turn_start_file_path(state_dir, session_id)[:-len(".txt")] + ".刚停下.json"
+
+
+def mark_stopped(state_dir, session_id, stopped_at, task_started_at):
+    """记下「这个会话刚停下」：什么时候停的、这件事最初是什么时候开始的（不知道就是 None）。"""
+    os.makedirs(state_dir, exist_ok=True)
+    with open(stop_mark_file_path(state_dir, session_id), "w", encoding="utf-8") as mark_file:
+        json.dump({"stopped_at": stopped_at, "task_started_at": task_started_at}, mark_file)
+
+
+def read_stop_mark(state_dir, session_id):
+    """读「刚停下」的标记；会话已经又动起来了（标记被取走）就返回 None。"""
+    try:
+        with open(stop_mark_file_path(state_dir, session_id), encoding="utf-8") as mark_file:
+            return json.load(mark_file)
+    except FileNotFoundError:
+        return None
+
+
+def take_stop_mark(state_dir, session_id):
+    """会话又动起来了：取走「刚停下」的标记并返回它；没有标记返回 None。"""
+    mark = read_stop_mark(state_dir, session_id)
+    if mark is not None:
+        os.remove(stop_mark_file_path(state_dir, session_id))
+    return mark
+
+
 def waiting_mark_file_path(state_dir, session_id):
     return turn_start_file_path(state_dir, session_id)[:-len(".txt")] + ".等待批准.json"
 
@@ -304,11 +337,11 @@ def decide_delivery(event_kind, elapsed_seconds, idle_seconds, settings):
     return None
 
 
-def start_background_delivery(text, recheck_after_seconds, session_id, waiting_since):
+def start_background_delivery(text, recheck_after_seconds, session_id, waiting_since, stopped_at=None):
     """另起一个脱离钩子的后台进程去发送，钩子本身立刻返回，不拖慢 AI。"""
     delivery_order = json.dumps({
         "text": text, "recheck_after_seconds": recheck_after_seconds,
-        "session_id": session_id, "waiting_since": waiting_since})
+        "session_id": session_id, "waiting_since": waiting_since, "stopped_at": stopped_at})
     subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), "deliver", delivery_order],
         start_new_session=True,
@@ -319,8 +352,21 @@ def start_background_delivery(text, recheck_after_seconds, session_id, waiting_s
 RECHECK_GIVE_UP_SECONDS = 1800
 
 
-def deliver(text, recheck_after_seconds, session_id, waiting_since):
-    """后台进程做的事：立刻发；或者是等批准的补查——那次请求还卡着、人也确实不在，才发。"""
+def deliver(text, recheck_after_seconds, session_id, waiting_since, stopped_at=None):
+    """后台进程做的事。
+
+    「跑完了」（给了 stopped_at）：先等一小会儿，会话没有又动起来才发。
+    等批准的补查（recheck_after_seconds 大于 0）：那次请求还卡着、人也确实不在，才发。
+    其余：立刻发。
+    """
+    if stopped_at is not None:
+        time.sleep(CONFIRM_STOP_SECONDS)
+        stop_mark = read_stop_mark(STATE_DIR, session_id)
+        if stop_mark is None or stop_mark["stopped_at"] != stopped_at:
+            # 被后台任务的完成通知叫醒接着干了，或者之后又停了一次（那一次自己会发）
+            write_log_line(DECISION_RECORD_PATH, "会话 %s｜停下后 %d 秒内又动起来了，这条「跑完了」没发" % (
+                session_id[:8], CONFIRM_STOP_SECONDS))
+            return
     if recheck_after_seconds > 0:
         give_up_at = time.time() + RECHECK_GIVE_UP_SECONDS
         seconds_to_wait = recheck_after_seconds
@@ -340,6 +386,18 @@ def deliver(text, recheck_after_seconds, session_id, waiting_since):
 
 TOOL_LABELS = {"claude": "Claude Code", "codex": "Codex"}
 HOOK_EVENTS = ("turn-start", "turn-end", "needs-approval", "tool-finished")
+
+
+def write_decision_record(tool, event, hook_input, elapsed_seconds, idle_seconds, decision):
+    """每次「停下」「要批准」都记一行：收到了什么、最后发没发。查「为什么响了／为什么没响」就看这个文件。"""
+    background_tasks = ["%s:%s" % (task.get("type"), task.get("status"))
+                        for task in hook_input.get("background_tasks") or []]
+    write_log_line(DECISION_RECORD_PATH, "%s %s｜%s｜会话 %s｜子agent %s｜工具 %s｜后台任务 %s｜已运行 %s 秒｜键鼠空闲 %s 秒 → %s" % (
+        tool, event, os.path.basename(str(hook_input.get("cwd")).rstrip("/")), hook_input["session_id"][:8],
+        hook_input.get("agent_type") or "无", hook_input.get("tool_name") or "无",
+        ",".join(background_tasks) if "background_tasks" in hook_input else "钩子没给",
+        "未知" if elapsed_seconds is None else int(elapsed_seconds),
+        "未查" if idle_seconds is None else int(idle_seconds), decision))
 
 
 def report_problem(text):
@@ -371,9 +429,14 @@ def main(argv, stdin_text):
     if event == "turn-start":
         clear_waiting_for_approval(STATE_DIR, session_id)
         was_waiting_for_background_task = clear_background_wait_mark(STATE_DIR, session_id)
+        stop_mark = take_stop_mark(STATE_DIR, session_id)
         # 后台任务做完叫醒 AI 也算「一轮开始」，但整件事还是同一件，用时接着最初那条指令算
-        if not (was_waiting_for_background_task and turn_elapsed_seconds(STATE_DIR, session_id, now_timestamp) is not None):
-            record_turn_start(STATE_DIR, session_id, now_timestamp)
+        if was_waiting_for_background_task and turn_elapsed_seconds(STATE_DIR, session_id, now_timestamp) is not None:
+            return 0
+        woken_right_after_stopping = (stop_mark is not None and stop_mark["task_started_at"] is not None
+                                      and now_timestamp - stop_mark["stopped_at"] < CONFIRM_STOP_SECONDS)
+        record_turn_start(STATE_DIR, session_id,
+                          stop_mark["task_started_at"] if woken_right_after_stopping else now_timestamp)
         return 0
 
     if not hook_input.get("cwd"):
@@ -389,21 +452,30 @@ def main(argv, stdin_text):
         clear_waiting_for_approval(STATE_DIR, session_id)
         if background_task_still_running(hook_input):
             mark_waiting_for_background_task(STATE_DIR, session_id)
+            write_decision_record(tool, event, hook_input, elapsed_seconds, None, "不发：后台任务还在跑")
             return 0  # 只做完了一小步，等整件事做完再提醒
         clear_background_wait_mark(STATE_DIR, session_id)
         forget_turn_start(STATE_DIR, session_id)
+        task_started_at = None if elapsed_seconds is None else now_timestamp - elapsed_seconds
+        mark_stopped(STATE_DIR, session_id, now_timestamp, task_started_at)
         waiting_since = None
     else:
         mark_waiting_for_approval(STATE_DIR, session_id, now_timestamp, hook_input.get("tool_name"))
         waiting_since = now_timestamp
         if hook_input.get("tool_name") == "AskUserQuestion":
             event = "asks-question"
-    recheck_after_seconds = decide_delivery(event, elapsed_seconds, keyboard_mouse_idle_seconds(), settings)
+    idle_seconds = keyboard_mouse_idle_seconds()
+    recheck_after_seconds = decide_delivery(event, elapsed_seconds, idle_seconds, settings)
+    write_decision_record(tool, event, hook_input, elapsed_seconds, idle_seconds,
+                          {None: "不发：时间短且人在电脑前", 0: "发（跑完了要先确认 %d 秒没被叫醒）" % CONFIRM_STOP_SECONDS if event == "turn-end" else "立刻发"}.get(recheck_after_seconds, "过 %s 秒补查" % recheck_after_seconds))
     if recheck_after_seconds is None:
         return 0
     summary = one_line_summary(summary_source_from_hook(event, hook_input), settings["summary_char_limit"])
     text = build_message(TOOL_LABELS[tool], event, hook_input["cwd"], elapsed_seconds, summary)
-    start_background_delivery(text, recheck_after_seconds, session_id, waiting_since)
+    if event == "turn-end":
+        start_background_delivery(text, recheck_after_seconds, session_id, waiting_since, now_timestamp)
+    else:
+        start_background_delivery(text, recheck_after_seconds, session_id, waiting_since)
     return 0
 
 
@@ -412,7 +484,7 @@ if __name__ == "__main__":
         if len(sys.argv) == 3 and sys.argv[1] == "deliver":
             delivery_order = json.loads(sys.argv[2])
             deliver(delivery_order["text"], delivery_order["recheck_after_seconds"],
-                    delivery_order["session_id"], delivery_order["waiting_since"])
+                    delivery_order["session_id"], delivery_order["waiting_since"], delivery_order["stopped_at"])
         else:
             main(sys.argv[1:], sys.stdin.read())
     except Exception:

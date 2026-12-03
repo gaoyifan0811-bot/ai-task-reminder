@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import task_reminder
 from task_reminder import (
     background_task_still_running, clear_waiting_for_approval, decide_delivery, deliver, main,
-    mark_waiting_for_approval,
+    mark_stopped, mark_waiting_for_approval,
     summary_source_from_hook, waiting_for_approval_since,
 )
 
@@ -86,6 +86,7 @@ class MainTest(unittest.TestCase):
     def setUp(self):
         self.patch("STATE_DIR", os.path.join(tempfile.mkdtemp(), "状态"))
         self.patch("LOG_PATH", os.path.join(tempfile.mkdtemp(), "日志.txt"))
+        self.patch("DECISION_RECORD_PATH", os.path.join(tempfile.mkdtemp(), "提醒记录.txt"))
         self.mock_read_settings = self.patch("read_settings", mock.Mock(return_value=dict(SETTINGS)))
         self.mock_idle = self.patch("keyboard_mouse_idle_seconds", mock.Mock(return_value=5.0))
         self.mock_start = self.patch("start_background_delivery", mock.Mock())
@@ -107,7 +108,7 @@ class MainTest(unittest.TestCase):
         self.mock_start.assert_not_called()
         self.assertEqual(self.run_main_at(1200.0, ["claude", "turn-end"],
                                           dict(hook, last_assistant_message="做完了")), 0)
-        self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲｜用时 3 分钟\n做完了", 0, "s1", None)
+        self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲｜用时 3 分钟\n做完了", 0, "s1", None, 1200.0)
 
     def test_main_short_turn_with_user_present_stays_silent(self):
         hook = {"session_id": "s1", "cwd": "/Users/x/项目甲"}
@@ -119,7 +120,7 @@ class MainTest(unittest.TestCase):
         self.mock_idle.return_value = 600.0
         self.run_main_at(1000.0, ["codex", "turn-end"],
                          {"session_id": "新会话", "cwd": "/Users/x/项目乙", "last_assistant_message": None})
-        self.mock_start.assert_called_once_with("✅ Codex 跑完了｜项目乙", 0, "新会话", None)
+        self.mock_start.assert_called_once_with("✅ Codex 跑完了｜项目乙", 0, "新会话", None, 1000.0)
 
     def test_main_needs_approval_with_user_present_schedules_recheck(self):
         hook = {"session_id": "s1", "cwd": "/Users/x/项目甲"}
@@ -141,7 +142,7 @@ class MainTest(unittest.TestCase):
         self.mock_idle.return_value = 600.0
         self.run_main_at(1000.0, ["claude", "turn-end"],
                          {"session_id": "s1", "cwd": "/Users/x/项目甲", "last_assistant_message": "机密内容"})
-        self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲", 0, "s1", None)
+        self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲", 0, "s1", None, 1000.0)
 
     def test_main_returns_zero_and_alerts_on_invalid_json(self):
         self.assertEqual(main(["codex", "turn-end"], "这不是 JSON"), 0)
@@ -159,7 +160,7 @@ class MainTest(unittest.TestCase):
         self.run_main_at(1030.0, ["claude", "turn-end"], hook)
         self.mock_idle.return_value = 600.0
         self.run_main_at(9000.0, ["claude", "turn-end"], hook)
-        self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲", 0, "s1", None)
+        self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲", 0, "s1", None, 9000.0)
 
     def test_main_turn_end_with_running_background_task_stays_silent(self):
         hook = {"session_id": "s1", "cwd": "/Users/x/项目甲"}
@@ -177,7 +178,7 @@ class MainTest(unittest.TestCase):
         self.run_main_at(1900.0, ["claude", "turn-start"], hook)
         self.run_main_at(1930.0, ["claude", "turn-end"],
                          dict(hook, last_assistant_message="全部做完", background_tasks=[]))
-        self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲｜用时 15 分钟\n全部做完", 0, "s1", None)
+        self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲｜用时 15 分钟\n全部做完", 0, "s1", None, 1930.0)
 
     def test_main_new_prompt_after_whole_task_finished_starts_timing_afresh(self):
         hook = {"session_id": "s1", "cwd": "/Users/x/项目甲"}
@@ -189,6 +190,16 @@ class MainTest(unittest.TestCase):
         self.run_main_at(5000.0, ["claude", "turn-start"], hook)
         self.run_main_at(5030.0, ["claude", "turn-end"], dict(hook, background_tasks=[]))
         self.mock_start.assert_not_called()
+
+    def test_main_woken_right_after_stopping_keeps_timing_from_first_prompt(self):
+        # 停下那一瞬间后台任务刚好都做完，几秒后 AI 被排着队的完成通知叫醒：还是同一件事
+        hook = {"session_id": "s1", "cwd": "/Users/x/项目甲"}
+        self.run_main_at(1000.0, ["claude", "turn-start"], hook)
+        self.run_main_at(1060.0, ["claude", "turn-end"], dict(hook, background_tasks=[]))
+        self.run_main_at(1064.0, ["claude", "turn-start"], hook)
+        self.mock_start.reset_mock()
+        self.run_main_at(1900.0, ["claude", "turn-end"], dict(hook, last_assistant_message="全部做完", background_tasks=[]))
+        self.mock_start.assert_called_once_with("✅ Claude Code 跑完了｜项目甲｜用时 15 分钟\n全部做完", 0, "s1", None, 1900.0)
 
     def test_main_tool_finished_does_not_need_cwd(self):
         self.assertEqual(main(["codex", "tool-finished"], json.dumps({"session_id": "s1"})), 0)
@@ -210,6 +221,9 @@ class DeliverTest(unittest.TestCase):
         patcher = mock.patch.object(task_reminder, "STATE_DIR", self.state_dir)
         patcher.start()
         self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(task_reminder, "DECISION_RECORD_PATH", os.path.join(tempfile.mkdtemp(), "提醒记录.txt"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         for target, name in [(task_reminder, "send_with_retry"), (task_reminder.time, "sleep"),
                              (task_reminder, "read_settings"), (task_reminder, "keyboard_mouse_idle_seconds")]:
             patcher = mock.patch.object(target, name)
@@ -222,6 +236,23 @@ class DeliverTest(unittest.TestCase):
         deliver("文本", 0, "s1", None)
         self.mock_sleep.assert_not_called()
         self.mock_send_with_retry.assert_called_once_with(SETTINGS["webhook_url"], "文本")
+
+    def test_deliver_finished_message_waits_to_confirm_the_stop(self):
+        mark_stopped(self.state_dir, "s1", 1930.0, 1000.0)
+        deliver("文本", 0, "s1", None, 1930.0)
+        self.mock_sleep.assert_called_once_with(task_reminder.CONFIRM_STOP_SECONDS)
+        self.mock_send_with_retry.assert_called_once_with(SETTINGS["webhook_url"], "文本")
+
+    def test_deliver_finished_message_is_dropped_when_ai_was_woken_meanwhile(self):
+        mark_stopped(self.state_dir, "s1", 1930.0, 1000.0)
+        self.mock_sleep.side_effect = lambda seconds: task_reminder.take_stop_mark(self.state_dir, "s1")
+        deliver("文本", 0, "s1", None, 1930.0)
+        self.mock_send_with_retry.assert_not_called()
+
+    def test_deliver_finished_message_is_dropped_when_a_later_stop_replaced_it(self):
+        mark_stopped(self.state_dir, "s1", 1990.0, 1000.0)
+        deliver("文本", 0, "s1", None, 1930.0)
+        self.mock_send_with_retry.assert_not_called()
 
     def test_deliver_recheck_sends_when_still_waiting_and_user_away(self):
         mark_waiting_for_approval(self.state_dir, "s1", 1030.0, "Bash")
